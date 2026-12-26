@@ -20,7 +20,6 @@ try {
 const usedTokens = new Set();
 
 router.use((req, res, next) => {
-  console.log('🔄 SSO Middleware - Request URL:', req.url);
   
   const pool = req.app.get('pool');
   if (!pool) {
@@ -33,6 +32,31 @@ router.use((req, res, next) => {
   req.pool = pool;
   console.log('✅ Database pool attached to request');
   next();
+});
+
+router.get('/auth/me', async (req, res, next) => {
+  const origin = req.get('Origin');
+  if (origin && !['https://buyers.globpulse.com', 'https://test-buyers.globpulse.com'].includes(origin)) {
+    return res.sendStatus(403);
+  }
+
+  res.set('Cache-Control', 'no-store');
+  if (!req.session?.userId) {
+    return res.sendStatus(401);
+  }
+
+  try {
+    const [users] = await req.pool.execute(
+      'SELECT id, user_id, name, email, role FROM users WHERE user_id = ? LIMIT 1',
+      [req.session.userId]
+    );
+    if (!users.length) {
+      return res.sendStatus(401);
+    }
+    return res.json({ user: users[0] });
+  } catch (error) {
+    return next(error);
+  }
 });
 
 router.get('/sso/login', async (req, res) => {
@@ -148,7 +172,6 @@ router.get('/sso/login', async (req, res) => {
     }
 
     const dbUser = fullRow[0];
-    console.log('✅ Verification successful:', dbUser);
 
     // Setup session
     req.session.userId = dbUser.user_id;
