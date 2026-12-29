@@ -1,9 +1,6 @@
 const express = require('express');
 const router = express.Router();
 
-/* ─────────────────────────────────────────────
-   GET /api/tracking/counts
-───────────────────────────────────────────── */
 router.get('/api/tracking/counts', async (req, res) => {
   const pool = req.app.get('pool');
   const { seller_id } = req.query;
@@ -16,39 +13,39 @@ router.get('/api/tracking/counts', async (req, res) => {
   }
 
   try {
-    const [results] = await pool.query(
-      `
-      SELECT 
-        (SELECT COUNT(*) FROM email_history_companies 
-         WHERE seller_id = ? AND status = 'sent') AS sent,
-        
-        (SELECT COUNT(*) FROM email_history_companies 
-         WHERE seller_id = ? AND message IS NOT NULL AND message <> '' AND reply_date IS NOT NULL) AS replied,
-        
-        (SELECT COUNT(*) FROM email_history_companies 
-         WHERE seller_id = ? AND response = 'interested') AS interested,
-        
-        (SELECT COUNT(*) FROM email_history_companies 
-         WHERE seller_id = ? AND response = 'not_interested') AS not_interested,
-        
-        (SELECT COUNT(*) FROM email_history_companies 
-         WHERE seller_id = ?) AS total_contacted
-    `,
-      [seller_id, seller_id, seller_id, seller_id, seller_id]
+    const [[r]] = await pool.query(
+      `SELECT
+         COUNT(*) AS total_emails,
+         COUNT(DISTINCT buyer_id) AS total_buyers,
+         COALESCE(SUM(cs = 'sent'), 0)           AS sent,
+         COALESCE(SUM(cs = 'replied'), 0)        AS replied,
+         COALESCE(SUM(cs = 'interested'), 0)     AS interested,
+         COALESCE(SUM(cs = 'not_interested'), 0) AS not_interested
+       FROM (
+         SELECT buyer_id,
+           CASE
+             WHEN response = 'interested' THEN 'interested'
+             WHEN response = 'not_interested' THEN 'not_interested'
+             WHEN reply_date IS NOT NULL AND response IS NULL THEN 'replied'
+             ELSE 'sent'
+           END AS cs
+         FROM email_history_companies
+         WHERE seller_id = ?
+       ) t`,
+      [seller_id]
     );
-
-    const data = results[0] || {};
 
     res.json({
       success: true,
       data: {
-        sent: data.sent || 0,
-        replied: data.replied || 0,
-        interested: data.interested || 0,
-        not_interested: data.not_interested || 0,
+        sent: Number(r.sent) || 0,
+        replied: Number(r.replied) || 0,
+        interested: Number(r.interested) || 0,
+        not_interested: Number(r.not_interested) || 0,
       },
       total: {
-        all: data.total_contacted || 0,
+        all: Number(r.total_emails) || 0,
+        buyers: Number(r.total_buyers) || 0,
       },
     });
   } catch (err) {
@@ -62,7 +59,7 @@ router.get('/api/tracking/counts', async (req, res) => {
 
 router.get('/api/tracking/page/new', async (req, res) => {
   const pool = req.app.get('pool');
-  const { seller_id, page = 1, limit = 10, search = '' } = req.query;
+  const { seller_id, page = 1, limit = 10, search = '', status = 'sent' } = req.query;
 
   if (!seller_id) {
     return res.status(400).json({
@@ -72,143 +69,122 @@ router.get('/api/tracking/page/new', async (req, res) => {
   }
 
   try {
-    const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
+    const pageNum = Math.max(parseInt(page) || 1, 1);
+    const limitNum = Math.max(parseInt(limit) || 10, 1);
     const offset = (pageNum - 1) * limitNum;
+    const tab = ['sent', 'replied', 'interested', 'not_interested'].includes(status)
+      ? status
+      : 'sent';
 
-    // Build WHERE clause with search
+    // Filters
     let whereClause = 'WHERE seller_id = ?';
-    let params = [seller_id];
+    const params = [seller_id];
 
     if (search && search.trim() !== '') {
-      const searchPattern = `%${search}%`;
+      const p = `%${search.trim()}%`;
       whereClause += ` AND (
-        company_name LIKE ? OR 
-        country LIKE ? OR 
-        product_name LIKE ? OR 
-        contact_name LIKE ? OR 
+        company_name LIKE ? OR
+        country LIKE ? OR
+        product_name LIKE ? OR
+        contact_name LIKE ? OR
         email LIKE ? OR
         hsn_code LIKE ?
       )`;
-      params.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern);
+      params.push(p, p, p, p, p, p);
     }
 
-    // Get total count with search
-    const [[totalResult]] = await pool.query(
-      `
-      SELECT COUNT(*) AS total
-      FROM email_history_companies
-      ${whereClause}
-    `,
+    // One status rule, used by counts and list
+    const statusCase = `
+      CASE
+        WHEN response = 'interested' THEN 'interested'
+        WHEN response = 'not_interested' THEN 'not_interested'
+        WHEN reply_date IS NOT NULL AND response IS NULL THEN 'replied'
+        ELSE 'sent'
+      END`;
+
+    // Counts for all tabs
+    const [[c]] = await pool.query(
+      `SELECT
+         COUNT(*) AS total_emails,
+         COUNT(DISTINCT buyer_id) AS total_buyers,
+         COALESCE(SUM(cs = 'sent'), 0)           AS sent_count,
+         COALESCE(SUM(cs = 'replied'), 0)        AS replied_count,
+         COALESCE(SUM(cs = 'interested'), 0)     AS interested_count,
+         COALESCE(SUM(cs = 'not_interested'), 0) AS not_interested_count
+       FROM (
+         SELECT buyer_id, ${statusCase} AS cs
+         FROM email_history_companies
+         ${whereClause}
+       ) t`,
       params
     );
 
-    const totalContacted = totalResult.total || 0;
-
-    // Get paginated data with search
-    const [allData] = await pool.query(
-      `
-      SELECT
-        id,
-        buyer_id,
-        company_name,
-        country,
-        contact_name,
-        email,
-        product_name,
-        sent_at,
-        reply_date,
-        responded_at,
-        response,
-        status,
-        template_used,
-        subject,
-        message,
-        hsn_code,
-        CASE
-          WHEN response = 'interested' THEN 'interested'
-          WHEN response = 'not_interested' THEN 'not_interested'
-          WHEN reply_date IS NOT NULL AND response IS NULL THEN 'replied'
-          WHEN status = 'sent' AND response IS NULL AND reply_date IS NULL THEN 'sent'
-          ELSE 'sent'
-        END AS current_status,
-        COALESCE(responded_at, reply_date, sent_at) AS last_interaction
-      FROM email_history_companies
-      ${whereClause}
-      ORDER BY sent_at DESC
-      LIMIT ? OFFSET ?
-    `,
-      [...params, limitNum, offset]
-    );
-
-    // Separate data by status
-    const sent = allData.filter((item) => item.current_status === 'sent');
-    const replied = allData.filter((item) => item.current_status === 'replied');
-    const interested = allData.filter((item) => item.current_status === 'interested');
-    const not_interested = allData.filter((item) => item.current_status === 'not_interested');
-
-    // Get counts with search
-    const [[countsResult]] = await pool.query(
-      `
-      SELECT
-        SUM(CASE 
-          WHEN response = 'interested' THEN 1 
-          WHEN response = 'not_interested' THEN 1 
-          WHEN reply_date IS NOT NULL AND response IS NULL THEN 1 
-          WHEN status = 'sent' AND response IS NULL AND reply_date IS NULL THEN 1 
-          ELSE 0 
-        END) AS total_emails,
-        SUM(CASE WHEN response = 'interested' THEN 1 ELSE 0 END) AS interested_count,
-        SUM(CASE WHEN response = 'not_interested' THEN 1 ELSE 0 END) AS not_interested_count,
-        SUM(CASE WHEN reply_date IS NOT NULL AND response IS NULL THEN 1 ELSE 0 END) AS replied_count,
-        SUM(CASE WHEN status = 'sent' AND response IS NULL AND reply_date IS NULL THEN 1 ELSE 0 END) AS sent_count
-      FROM email_history_companies
-      ${whereClause}
-    `,
-      params
-    );
-
-    // Calculate interaction count for each buyer
-    const buyerInteractionCounts = {};
-    allData.forEach(item => {
-      const key = item.buyer_id;
-      if (!buyerInteractionCounts[key]) {
-        buyerInteractionCounts[key] = 0;
-      }
-      buyerInteractionCounts[key]++;
-    });
-
-    // Add interaction_count to each item
-    const addInteractionCount = (items) => {
-      return items.map(item => ({
-        ...item,
-        interaction_count: buyerInteractionCounts[item.buyer_id] || 0
-      }));
+    const counts = {
+      sent: Number(c.sent_count) || 0,
+      replied: Number(c.replied_count) || 0,
+      interested: Number(c.interested_count) || 0,
+      not_interested: Number(c.not_interested_count) || 0,
     };
+    const tabTotal = counts[tab];
+
+    // Rows of the active tab only
+    const [rows] = await pool.query(
+      `SELECT * FROM (
+         SELECT
+           e.id,
+           e.buyer_id,
+           e.company_name,
+           e.country,
+           e.contact_name,
+           e.email,
+           e.product_name,
+           e.sent_at,
+           e.reply_date,
+           e.responded_at,
+           e.response,
+           e.status,
+           e.template_used,
+           e.subject,
+           e.message,
+           e.hsn_code,
+           ${statusCase} AS current_status,
+           COALESCE(e.responded_at, e.reply_date, e.sent_at) AS last_interaction,
+           (SELECT COUNT(*)
+              FROM email_history_companies x
+             WHERE x.buyer_id = e.buyer_id
+               AND x.seller_id = e.seller_id) AS interaction_count
+         FROM email_history_companies e
+         ${whereClause}
+       ) t
+       WHERE t.current_status = ?
+       ORDER BY t.sent_at DESC, t.id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, tab, limitNum, offset]
+    );
+
+    const data = { sent: [], replied: [], interested: [], not_interested: [] };
+    data[tab] = rows.map((r) => ({
+      ...r,
+      interaction_count: Number(r.interaction_count) || 0,
+    }));
 
     res.json({
       success: true,
-      data: {
-        sent: addInteractionCount(sent),
-        replied: addInteractionCount(replied),
-        interested: addInteractionCount(interested),
-        not_interested: addInteractionCount(not_interested),
-      },
+      data,
       pagination: {
         currentPage: pageNum,
-        totalPages: Math.ceil(totalContacted / limitNum),
-        totalItems: totalContacted,
+        totalPages: Math.ceil(tabTotal / limitNum),
+        totalItems: tabTotal,
         itemsPerPage: limitNum,
       },
-      counts: {
-        sent: countsResult.sent_count || 0,
-        replied: countsResult.replied_count || 0,
-        interested: countsResult.interested_count || 0,
-        not_interested: countsResult.not_interested_count || 0,
+      counts,
+      totals: {
+        emails: Number(c.total_emails) || 0,
+        buyers: Number(c.total_buyers) || 0,
       },
     });
   } catch (err) {
-    console.error('GET /api/tracking/page:', err);
+    console.error('GET /api/tracking/page/new:', err);
     res.status(500).json({
       success: false,
       error: err.message,

@@ -2,48 +2,57 @@
 const express = require('express');
 const router = express.Router();
 
+/* ─────────────────────────────────────────────
+   GET /api/contacts
+───────────────────────────────────────────── */
 router.get('/api/contacts', async (req, res) => {
   const pool = req.app.get('pool');
   const {
     seller_id,
     search = '',
     template = '',
+    company = '',
     response_type = '',
     page = 1,
     limit = 10,
   } = req.query;
- 
+
   if (!seller_id) {
     return res.status(400).json({ success: false, message: 'seller_id is required' });
   }
- 
+
   try {
-    const offset = (Number(page) - 1) * Number(limit);
     const limitNum = Number(limit);
- 
-    // Build WHERE conditions
+    const offset = (Number(page) - 1) * limitNum;
+
     let whereConditions = ['e.seller_id = ?'];
     let values = [seller_id];
- 
-    // Search filter - include hsn_code in search
+
+    // Search filter
     if (search) {
-      const searchPattern = `%${search}%`;
+      const p = `%${search}%`;
       whereConditions.push(`(
-        e.company_name LIKE ? OR 
-        e.product_name LIKE ? OR 
-        e.contact_name LIKE ? OR 
+        e.company_name LIKE ? OR
+        e.product_name LIKE ? OR
+        e.contact_name LIKE ? OR
         e.email LIKE ? OR
-        e.hsn_code LIKE ?  
+        e.hsn_code LIKE ?
       )`);
-      values.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern);
+      values.push(p, p, p, p, p);
     }
- 
+
     // Template filter
     if (template && template !== 'all') {
       whereConditions.push(`e.template_used = ?`);
       values.push(template);
     }
- 
+
+    // Company filter (exact name)
+    if (company && company !== 'all') {
+      whereConditions.push(`e.company_name = ?`);
+      values.push(company);
+    }
+
     // Response type filter
     if (response_type && response_type !== 'all') {
       if (response_type === 'interested') {
@@ -56,125 +65,71 @@ router.get('/api/contacts', async (req, res) => {
         whereConditions.push(`e.status = 'sent'`);
       }
     }
- 
-    const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
- 
-    // Get total count
-    const countQuery = `
-      SELECT COUNT(DISTINCT e.buyer_id) as total
-      FROM email_history_companies e
-      ${whereClause}
-    `;
- 
-    const [countResult] = await pool.query(countQuery, values);
+
+    const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+
+    // Total buyers
+    const [countResult] = await pool.query(
+      `SELECT COUNT(DISTINCT e.buyer_id) AS total
+       FROM email_history_companies e
+       ${whereClause}`,
+      values
+    );
     const total = countResult[0]?.total || 0;
- 
-    // Get paginated contacts - include hsn_code
-    const query = `
-      SELECT 
-        e.buyer_id,
-        e.contact_name,
-        e.from_email,
-        e.company_name,
-        e.product_name,
-        e.template_used,
-        e.email,
-        e.reply_date,
-        e.responded_at,
-        e.sent_at,
-        e.response,
-        e.status,
-        e.hsn_code 
-      FROM email_history_companies e
-      ${whereClause}
-      ORDER BY COALESCE(e.reply_date, e.responded_at, e.sent_at) DESC
-      LIMIT ? OFFSET ?
-    `;
- 
-    const [results] = await pool.query(query, [...values, limitNum, offset]);
- 
-    if (results.length === 0) {
-      return res.json({
-        success: true,
-        data: [],
-        total: 0,
-        pagination: {
-          total: 0,
-          page: Number(page),
-          limit: limitNum,
-          totalPages: 0,
-        },
-      });
-    }
- 
-    // Process results
-    const contactMap = new Map();
- 
-    results.forEach((row) => {
-      if (!contactMap.has(row.buyer_id)) {
-        contactMap.set(row.buyer_id, {
-          buyer_id: row.buyer_id,
-          contact_name: row.contact_name || 'Unknown',
-          from_email: row.from_email || '',
-          company_name: row.company_name || '',
-          product_name: row.product_name || '',
-          template_used: row.template_used || '',
-          phone: row.contact_name && row.contact_name.match(/^\+?\d+$/) ? row.contact_name : '',
-          interaction_count: 0,
-          response: null,
-          email: row.email || row.from_email || '',
-          last_interaction: row.sent_at || row.reply_date || row.responded_at,
-          has_interested: false,
-          has_not_interested: false,
-          has_replied: false,
-          hsn_code: row.hsn_code || '',
-        });
-      }
- 
-      const contact = contactMap.get(row.buyer_id);
-      contact.interaction_count++;
- 
-      if (row.response === 'interested') {
-        contact.has_interested = true;
-        contact.response = 'interested';
-      } else if (row.response === 'not_interested') {
-        contact.has_not_interested = true;
-        contact.response = 'not_interested';
-      } else if (row.reply_date || row.responded_at) {
-        contact.has_replied = true;
-        contact.response = 'replied';
-      }
- 
-      const recordDate = row.reply_date || row.responded_at || row.sent_at;
-      if (
-        recordDate &&
-        (!contact.last_interaction || new Date(recordDate) > new Date(contact.last_interaction))
-      ) {
-        contact.last_interaction = recordDate;
-      }
-    });
- 
-    const cleanedResults = Array.from(contactMap.values()).map((contact) => ({
-      ...contact,
-      response: contact.has_interested
+
+    // One row per buyer, so LIMIT works on buyers
+    const [results] = await pool.query(
+      `SELECT
+         e.buyer_id,
+         MAX(e.contact_name)  AS contact_name,
+         MAX(e.from_email)    AS from_email,
+         MAX(e.company_name)  AS company_name,
+         MAX(e.product_name)  AS product_name,
+         MAX(e.template_used) AS template_used,
+         MAX(e.email)         AS email,
+         MAX(e.hsn_code)      AS hsn_code,
+         COUNT(*)             AS interaction_count,
+         MAX(e.response = 'interested')      AS has_interested,
+         MAX(e.response = 'not_interested')  AS has_not_interested,
+         MAX(e.reply_date IS NOT NULL OR e.responded_at IS NOT NULL) AS has_replied,
+         MAX(e.status = 'sent')              AS has_sent,
+         MAX(COALESCE(e.reply_date, e.responded_at, e.sent_at)) AS last_interaction
+       FROM email_history_companies e
+       ${whereClause}
+       GROUP BY e.buyer_id
+       ORDER BY last_interaction DESC
+       LIMIT ? OFFSET ?`,
+      [...values, limitNum, offset]
+    );
+
+    const data = results.map((r) => ({
+      buyer_id: r.buyer_id,
+      contact_name: r.contact_name || 'Unknown',
+      from_email: r.from_email || '',
+      company_name: r.company_name || '',
+      product_name: r.product_name || '',
+      template_used: r.template_used || '',
+      phone: r.contact_name && /^\+?\d+$/.test(r.contact_name) ? r.contact_name : '',
+      interaction_count: Number(r.interaction_count),
+      status: r.has_sent ? 'sent' : 'pending',
+      response: r.has_interested
         ? 'interested'
-        : contact.has_not_interested
+        : r.has_not_interested
         ? 'not_interested'
-        : contact.has_replied
+        : r.has_replied
         ? 'replied'
         : null,
+      email: r.email || r.from_email || '',
+      last_interaction: r.last_interaction,
+      hsn_code: r.hsn_code || '',
     }));
- 
-    cleanedResults.sort((a, b) => {
-      return new Date(b.last_interaction) - new Date(a.last_interaction);
-    });
- 
+
     res.json({
       success: true,
-      data: cleanedResults,
-      total: total,
+      data,
+      total,
       pagination: {
-        total: total,
+        total,
         page: Number(page),
         limit: limitNum,
         totalPages: Math.ceil(total / limitNum),
@@ -185,6 +140,40 @@ router.get('/api/contacts', async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Error fetching contacts',
+      error: error.message,
+    });
+  }
+});
+
+/* ─────────────────────────────────────────────
+   GET /api/contacts/companies
+───────────────────────────────────────────── */
+router.get('/api/contacts/companies', async (req, res) => {
+  const pool = req.app.get('pool');
+  const { seller_id } = req.query;
+
+  if (!seller_id) {
+    return res.status(400).json({ success: false, message: 'seller_id is required' });
+  }
+
+  try {
+    const [companies] = await pool.query(
+      `SELECT DISTINCT company_name AS company
+       FROM email_history_companies
+       WHERE seller_id = ?
+         AND company_name IS NOT NULL
+         AND company_name != ''
+       ORDER BY company_name
+       LIMIT 500`,
+      [seller_id]
+    );
+
+    res.json(companies);
+  } catch (error) {
+    console.error('Error fetching contacts companies:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching companies',
       error: error.message,
     });
   }
@@ -202,56 +191,35 @@ router.get('/api/contacts/stats', async (req, res) => {
   }
 
   try {
-    const [totalResult] = await pool.query(
-      `
-      SELECT COUNT(DISTINCT buyer_id) as total
-      FROM email_history_companies
-      WHERE seller_id = ?
-    `,
+    // Each buyer counted once, same priority as the list
+    const [rows] = await pool.query(
+      `SELECT
+         COUNT(*) AS total,
+         COALESCE(SUM(resp = 'interested'), 0)     AS interested,
+         COALESCE(SUM(resp = 'not_interested'), 0) AS not_interested,
+         COALESCE(SUM(resp = 'pending'), 0)        AS pending
+       FROM (
+         SELECT buyer_id,
+           CASE
+             WHEN MAX(response = 'interested') = 1     THEN 'interested'
+             WHEN MAX(response = 'not_interested') = 1 THEN 'not_interested'
+             ELSE 'pending'
+           END AS resp
+         FROM email_history_companies
+         WHERE seller_id = ?
+         GROUP BY buyer_id
+       ) t`,
       [seller_id]
     );
 
-    const [interestedResult] = await pool.query(
-      `
-      SELECT COUNT(DISTINCT buyer_id) as interested
-      FROM email_history_companies
-      WHERE seller_id = ? AND response = 'interested'
-    `,
-      [seller_id]
-    );
-
-    const [notInterestedResult] = await pool.query(
-      `
-      SELECT COUNT(DISTINCT buyer_id) as not_interested
-      FROM email_history_companies
-      WHERE seller_id = ? AND response = 'not_interested'
-    `,
-      [seller_id]
-    );
-
-    const [pendingResult] = await pool.query(
-      `
-      SELECT COUNT(DISTINCT buyer_id) as pending
-      FROM email_history_companies
-      WHERE seller_id = ? AND (response IS NULL OR response = '')
-    `,
-      [seller_id]
-    );
-
-    const total = totalResult[0]?.total || 0;
-    const interested = interestedResult[0]?.interested || 0;
-    const not_interested = notInterestedResult[0]?.not_interested || 0;
-    const pending = pendingResult[0]?.pending || 0;
-
-    console.log('Stats for seller:', seller_id, { total, interested, not_interested, pending });
-
+    const r = rows[0] || {};
     res.json({
       success: true,
       data: {
-        total: total,
-        interested: interested,
-        not_interested: not_interested,
-        pending: pending,
+        total: Number(r.total) || 0,
+        interested: Number(r.interested) || 0,
+        not_interested: Number(r.not_interested) || 0,
+        pending: Number(r.pending) || 0,
       },
     });
   } catch (error) {
@@ -277,15 +245,13 @@ router.get('/api/contacts/templates', async (req, res) => {
 
   try {
     const [templates] = await pool.query(
-      `
-      SELECT DISTINCT template_used as template
-      FROM email_history_companies 
-      WHERE seller_id = ? 
-      AND template_used IS NOT NULL 
-      AND template_used != ''
-      ORDER BY template_used
-      LIMIT 100
-    `,
+      `SELECT DISTINCT template_used AS template
+       FROM email_history_companies
+       WHERE seller_id = ?
+         AND template_used IS NOT NULL
+         AND template_used != ''
+       ORDER BY template_used
+       LIMIT 100`,
       [seller_id]
     );
 
@@ -299,6 +265,7 @@ router.get('/api/contacts/templates', async (req, res) => {
     });
   }
 });
+
 
 /* ─────────────────────────────────────────────
    GET /api/contacts/search
